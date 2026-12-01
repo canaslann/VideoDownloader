@@ -26,10 +26,10 @@ function Test-FFmpeg([string]$folder) {
     return $true
 }
 
-function Save-ReleaseFile([string]$url, [string]$path) {
+function Save-ReleaseFile([string]$url, [string]$path, [string]$name = 'FFmpeg') {
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     & $curl --fail --location --retry 2 --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 900 --progress-bar --output $path $url
-    if ($LASTEXITCODE -ne 0) { throw "FFmpeg indirilemedi (curl $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) { throw "$name indirilemedi (curl $LASTEXITCODE)." }
 }
 
 function Receive-VerifiedArchive([string]$extension) {
@@ -88,6 +88,75 @@ function Expand-SevenZipArchive([string]$archivePath, [string]$stage) {
     if ($LASTEXITCODE -ne 0 -or -not (Test-FFmpeg $stage)) { throw '7z arsivi acilamadi.' }
 }
 
+function Install-YouTubeTools {
+    $folder = Join-Path $setupFolder 'youtube-tools'
+    $downloader = Join-Path $folder 'yt-dlp.exe'
+    $deno = Join-Path $folder 'deno.exe'
+    $node = Get-Command node.exe -All -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { [Diagnostics.FileVersionInfo]::GetVersionInfo($_.Source).FileMajorPart -ge 22 } |
+        Select-Object -First 1
+    $needDeno = -not [IO.File]::Exists($deno) -and $null -eq $node
+    if ([IO.File]::Exists($downloader) -and -not $needDeno) {
+        if ($null -ne $node -and -not [IO.File]::Exists($deno)) { Write-Host 'Mevcut Node.js kullanilacak.' }
+        Write-Host 'YouTube araclari zaten hazir.'
+        return
+    }
+
+    $stage = Join-Path $setupFolder ('.youtube-kurulum-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        $null = [IO.Directory]::CreateDirectory($stage)
+        $null = [IO.Directory]::CreateDirectory($folder)
+
+        if (-not [IO.File]::Exists($downloader)) {
+            $baseUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download'
+            $download = Join-Path $stage 'yt-dlp.exe'
+            $sums = Join-Path $stage 'SHA2-256SUMS'
+            Write-Host 'YouTube video araci indiriliyor (yt-dlp)...'
+            Save-ReleaseFile ($baseUrl + '/SHA2-256SUMS') $sums 'yt-dlp'
+            Save-ReleaseFile ($baseUrl + '/yt-dlp.exe') $download 'yt-dlp'
+            $expected = [regex]::Match([IO.File]::ReadAllText($sums), '(?m)^([a-fA-F0-9]{64})[ \t]+\*?yt-dlp\.exe\r?$')
+            if (-not $expected.Success -or (Get-FileHash -LiteralPath $download).Hash -ne $expected.Groups[1].Value) {
+                throw 'yt-dlp dosyasinin dogrulamasi basarisiz.'
+            }
+            Move-Item -LiteralPath $download -Destination $downloader -Force
+        }
+
+        if ($needDeno) {
+            $baseUrl = 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip'
+            $archivePath = Join-Path $stage 'deno.zip'
+            $sum = Join-Path $stage 'deno.sha256sum'
+            Write-Host 'YouTube calisma ortami indiriliyor (Deno)...'
+            Save-ReleaseFile ($baseUrl + '.sha256sum') $sum 'Deno'
+            Save-ReleaseFile $baseUrl $archivePath 'Deno'
+            $expected = [regex]::Match([IO.File]::ReadAllText($sum), '^\s*([a-fA-F0-9]{64})(?:\s|$)')
+            if (-not $expected.Success -or (Get-FileHash -LiteralPath $archivePath).Hash -ne $expected.Groups[1].Value) {
+                throw 'Deno arsivinin dogrulamasi basarisiz.'
+            }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            Add-Type -AssemblyName System.IO.Compression
+            $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
+            $binary = Join-Path $stage 'deno.exe'
+            try {
+                $entry = $archive.GetEntry('deno.exe')
+                if ($null -eq $entry -or $entry.Length -eq 0) { throw 'Arsivde deno.exe bulunamadi.' }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $binary)
+            }
+            finally { $archive.Dispose() }
+            Move-Item -LiteralPath $binary -Destination $deno -Force
+        }
+
+        Write-Host 'YouTube araclari hazir.'
+    }
+    catch {
+        throw ('YouTube kurulumu tamamlanamadi. ' + $_.Exception.Message)
+    }
+    finally {
+        if ([IO.Path]::GetDirectoryName($stage) -eq $setupFolder -and [IO.Directory]::Exists($stage)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 try {
     if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
         throw 'Bu BAT dosyasini VideoDownloader.exe ile ayni klasore koyup tekrar calistir.'
@@ -98,6 +167,7 @@ try {
     foreach ($location in $locations) {
         if (Test-FFmpeg $location) {
             Write-Host 'FFmpeg zaten hazir.'
+            Install-YouTubeTools
             exit 0
         }
     }
@@ -145,6 +215,7 @@ try {
 
     if (-not (Test-FFmpeg $bin)) { throw 'FFmpeg dosyalari kurulum klasorune yazilamadi.' }
     Write-Host 'FFmpeg hazir. Konum: ffmpeg\bin'
+    Install-YouTubeTools
     exit 0
 }
 catch {

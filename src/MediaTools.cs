@@ -40,6 +40,66 @@ namespace VideoDownloader
         internal int Embedded, Separate;
     }
 
+    internal sealed class YouTubeFormat
+    {
+        internal string Id;
+        internal int Resolution, FramesPerSecond;
+        internal bool HasAudio;
+
+        internal string Selector { get { return HasAudio ? Id : Id + "+ba"; } }
+
+        public override string ToString()
+        {
+            return FramesPerSecond > 0
+                ? string.Format("{0}p   |   {1} FPS   |   YouTube", Resolution, FramesPerSecond)
+                : string.Format("{0}p   |   YouTube", Resolution);
+        }
+    }
+
+    internal static class YouTube
+    {
+        internal static readonly string ToolsFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "youtube-tools");
+        internal static readonly string Downloader = Path.Combine(ToolsFolder, "yt-dlp.exe");
+        private static readonly string Deno = Path.Combine(ToolsFolder, "deno.exe");
+        internal static bool IsInstalled { get { return File.Exists(Downloader) && RuntimeArgument() != null; } }
+
+        internal static string RuntimeArgument()
+        {
+            if (File.Exists(Deno)) return "deno:" + Deno;
+            foreach (string entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+            {
+                string folder = entry.Trim().Trim('"');
+                if (folder.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || !Path.IsPathRooted(folder)) continue;
+                string node = Path.Combine(folder, "node.exe");
+                if (File.Exists(node) && FileVersionInfo.GetVersionInfo(node).FileMajorPart >= 22)
+                    return "node:" + node;
+            }
+            return null;
+        }
+
+        internal static bool IsSite(string address)
+        {
+            if (!MediaLink.IsWeb(address)) return false;
+            string host = new Uri(address).Host.TrimEnd('.').ToLowerInvariant();
+            return host == "youtu.be" || host == "youtube.com" || host.EndsWith(".youtube.com", StringComparison.Ordinal);
+        }
+
+        internal static string VideoAddress(string address)
+        {
+            if (!IsSite(address)) return null;
+            var uri = new Uri(address);
+            string path = uri.AbsolutePath.TrimEnd('/');
+            Match id;
+            if (uri.Host.TrimEnd('.').Equals("youtu.be", StringComparison.OrdinalIgnoreCase))
+                id = Regex.Match(path, @"^/([A-Za-z0-9_-]{11})$");
+            else if (path == "/watch")
+                id = Regex.Match(uri.Query, @"[?&]v=([A-Za-z0-9_-]{11})(?:&|$)");
+            else
+                id = Regex.Match(path, @"^/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})$");
+            return id.Success ? "https://www.youtube.com/watch?v=" + id.Groups[1].Value : null;
+        }
+    }
+
     internal sealed class MediaTools
     {
         internal const double MinimumSeconds = 60;
@@ -162,6 +222,127 @@ namespace VideoDownloader
         {
             int value;
             return int.TryParse(Json.Str(item, key), NumberStyles.Integer, CultureInfo.InvariantCulture, out value) ? value : 0;
+        }
+
+        private IEnumerable<string> YouTubeArguments()
+        {
+            string runtime = YouTube.RuntimeArgument();
+            if (!File.Exists(YouTube.Downloader) || runtime == null)
+                throw new InvalidOperationException("YouTube için önce Kurulum.bat dosyasını çalıştır.");
+
+            return new[]
+            {
+                "--ignore-config", "--no-plugin-dirs", "--no-playlist", "--match-filters", "!is_live",
+                "--no-js-runtimes", "--js-runtimes", runtime, "--ffmpeg-location", Path.GetDirectoryName(ffmpeg),
+                "--socket-timeout", "20"
+            };
+        }
+
+        internal async Task<YouTubeFormat[]> FindYouTubeFormats(string address, CancellationToken token)
+        {
+            var result = await Run(YouTube.Downloader, YouTubeArguments().Concat(new[]
+            {
+                "--dump-single-json", "--format", "bv+ba/b", "--", address
+            }), null, token).ConfigureAwait(false);
+            if (result.Code != 0 || string.IsNullOrWhiteSpace(result.Output))
+                throw YouTubeError(result, "YouTube kaynakları alınamadı. Video bağlantısını kontrol edip tekrar tara.");
+
+            return ReadYouTubeFormats(Json.Parse(result.Output));
+        }
+
+        internal static YouTubeFormat[] ReadYouTubeFormats(object metadata)
+        {
+            var formats = Json.Array(metadata, "formats")
+                .Where(format => !object.Equals(Json.Get(format, "has_drm"), true)
+                    && Regex.IsMatch(Json.Str(format, "format_id"), @"\A[A-Za-z0-9_-]+\z"))
+                .ToArray();
+            bool hasSeparateAudio = formats.Any(format => !HasYouTubeCodec(format, "vcodec") && HasYouTubeCodec(format, "acodec"));
+
+            // yt-dlp sorts formats from worst to best. Take its preferred format for each quality.
+            return formats.Reverse()
+                .Where(format => HasYouTubeCodec(format, "vcodec"))
+                .Select(format => new YouTubeFormat
+                {
+                    Id = Json.Str(format, "format_id"),
+                    Resolution = Math.Min(Integer(format, "width"), Integer(format, "height")),
+                    FramesPerSecond = (int)Math.Round(Number(format, "fps")),
+                    HasAudio = HasYouTubeCodec(format, "acodec")
+                })
+                .Where(format => format.Resolution > 0 && (format.HasAudio || hasSeparateAudio))
+                .GroupBy(format => new { format.Resolution, format.FramesPerSecond })
+                .Select(group => group.First())
+                .OrderByDescending(format => format.Resolution).ThenByDescending(format => format.FramesPerSecond)
+                .ToArray();
+        }
+
+        private static bool HasYouTubeCodec(object format, string stream)
+        {
+            string codec = Json.Str(format, stream);
+            return codec.Length > 0 && codec != "none";
+        }
+
+        internal async Task<DownloadResult> DownloadYouTube(string address, YouTubeFormat format, string folder, string title, IProgress<int> progress, CancellationToken token)
+        {
+            var arguments = YouTubeArguments();
+
+            Directory.CreateDirectory(folder);
+            string scratch = Path.Combine(folder, ".videodownloader-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(scratch);
+            try
+            {
+                string videoTitle = "Video";
+                int reported = 0;
+                var result = await Run(YouTube.Downloader, arguments.Concat(new[]
+                {
+                    "--format", format.Selector, "--merge-output-format", "mkv", "--remux-video", "mkv",
+                    "--abort-on-unavailable-fragments",
+                    "--newline", "--progress", "--progress-template", "download:PROGRESS:%(progress._percent_str)s",
+                    "--print", "after_move:TITLE:%(title)s", "--paths", "home:" + scratch, "--output", "video.%(ext)s",
+                    "--", address
+                }), line =>
+                {
+                    if (line.StartsWith("TITLE:", StringComparison.Ordinal))
+                        videoTitle = line.Substring(6);
+                    if (!line.StartsWith("PROGRESS:", StringComparison.Ordinal)) return;
+                    double percent;
+                    if (double.TryParse(line.Substring(9).Trim().TrimEnd('%'), NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out percent) && percent >= 0 && percent <= 100)
+                    {
+                        reported = Math.Max(reported, Math.Min(99, (int)percent));
+                        progress.Report(reported);
+                    }
+                }, token).ConfigureAwait(false);
+
+                string temporaryVideo = Path.Combine(scratch, "video.mkv");
+                if (result.Code != 0 || !File.Exists(temporaryVideo))
+                    throw YouTubeError(result, "YouTube videosu indirilemedi. Kaynakları yeniden tara.");
+
+                var check = await Run(ffprobe, new[] { "-v", "error", "-show_streams", "-show_format", "-of", "json", "-i", temporaryVideo },
+                    null, token).ConfigureAwait(false);
+                var actual = check.Code == 0 ? ReadProbe(check.Output, null) : null;
+                if (actual == null || actual.Sound == null)
+                    throw new InvalidOperationException("YouTube videosunun görüntü ve ses akışları doğrulanamadı.");
+
+                token.ThrowIfCancellationRequested();
+                string finalVideo = Path.Combine(folder, AvailableName(folder, string.IsNullOrWhiteSpace(title) ? videoTitle : title) + ".mkv");
+                File.Move(temporaryVideo, finalVideo);
+                return new DownloadResult { Path = finalVideo };
+            }
+            finally
+            {
+                try { Directory.Delete(scratch, true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        private static InvalidOperationException YouTubeError(ProcessResult result, string fallback)
+        {
+            string detail = result.Error.Split('\n').Select(line => line.Trim())
+                .LastOrDefault(line => line.StartsWith("ERROR:", StringComparison.Ordinal));
+            return new InvalidOperationException(detail == null
+                ? fallback
+                : "YouTube: " + new string(detail.Substring(6).Trim().Take(250).ToArray()));
         }
 
         internal async Task<DownloadResult> Download(Video video, MediaLink[] links, string folder, string title, IProgress<int> progress, CancellationToken token)
@@ -352,6 +533,7 @@ namespace VideoDownloader
         {
             internal int Code;
             internal string Output;
+            internal string Error;
         }
 
         private static async Task<ProcessResult> Run(string executable, IEnumerable<string> arguments, Action<string> output, CancellationToken token)
@@ -373,17 +555,17 @@ namespace VideoDownloader
                 }))
                 {
                     var stdout = new StringBuilder();
-                    Task drain = process.StandardError.ReadToEndAsync();
+                    var drain = process.StandardError.ReadToEndAsync();
                     string line;
                     while ((line = await process.StandardOutput.ReadLineAsync().ConfigureAwait(false)) != null)
                     {
                         if (output == null) stdout.AppendLine(line);
                         else output(line);
                     }
-                    await drain.ConfigureAwait(false);
+                    string error = await drain.ConfigureAwait(false);
                     await Task.Run(() => process.WaitForExit()).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
-                    return new ProcessResult { Code = process.ExitCode, Output = stdout.ToString() };
+                    return new ProcessResult { Code = process.ExitCode, Output = stdout.ToString(), Error = error };
                 }
             }
         }
