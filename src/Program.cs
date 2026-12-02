@@ -39,6 +39,7 @@ namespace VideoDownloader
         private CancellationTokenSource operation;
         private bool closing;
         private bool busy;
+        private bool preferJapaneseAudio;
 
         private void UpdateTools()
         {
@@ -115,7 +116,9 @@ namespace VideoDownloader
                 return;
             }
 
-            string slug = new Uri(address).Segments.LastOrDefault() ?? "";
+            var page = new Uri(address);
+            preferJapaneseAudio = page.Host.Split('.').Contains("anizume", StringComparer.OrdinalIgnoreCase);
+            string slug = page.Segments.LastOrDefault() ?? "";
             slug = Uri.UnescapeDataString(slug.Trim('/')).Replace('-', ' ').Trim();
             title.Text = slug == "" ? "Video" : slug;
             string kind = MediaLink.Identify(address, "");
@@ -179,13 +182,20 @@ namespace VideoDownloader
                 {
                     lastSnapshot = capture == null ? new[] { directLink } : await capture.SnapshotAsync();
                     token.Token.ThrowIfCancellationRequested();
-                    var videos = await new MediaTools(ffmpegFolder).FindVideos(lastSnapshot, token.Token);
+                    var videos = await new MediaTools(ffmpegFolder).FindVideos(lastSnapshot, token.Token, preferJapaneseAudio);
                     if (videos.Length == 0)
                         SetStatus("En az 60 saniyelik kaynak bulunamadı. Videonun oynadığını kontrol edip tekrar tara.", true);
                     else
                     {
                         choices.Items.AddRange(videos.Cast<object>().ToArray());
                         choices.SelectedIndex = 0;
+                        if (preferJapaneseAudio)
+                        {
+                            SetStatus(videos.Any(item => item.Sound != null && item.Sound.IsJapanese)
+                                ? "Listeden Japonca sesli kaynağı seçip Videoyu İndir’e tıkla."
+                                : "Japonca olarak etiketlenen ses bulunamadı. Oynatıcıda Japonca kaynağı açıp tekrar tara.");
+                            return;
+                        }
                         SetStatus("Video kaynağı hazır. İndir düğmesiyle kaydet.");
                     }
                 }
@@ -294,6 +304,7 @@ namespace VideoDownloader
             capture = null;
             directLink = null;
             youtubeAddress = null;
+            preferJapaneseAudio = false;
             counts.Text = "";
             if (active != null)
             {

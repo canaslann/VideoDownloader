@@ -17,6 +17,25 @@ namespace VideoDownloader
         internal int Index, Width, Height, FramesPerSecond;
         internal string Type, Codec, Language;
         internal bool IsDefault, AttachedPicture;
+
+        internal bool IsJapanese { get { return Language == "jpn"; } }
+
+        internal string AudioLabel
+        {
+            get
+            {
+                switch (Language)
+                {
+                    case "jpn": return "Japonca";
+                    case "eng": return "İngilizce";
+                    case "tur": return "Türkçe";
+                    case null:
+                    case "":
+                    case "und": return "Dil belirsiz";
+                    default: return Language.ToUpperInvariant();
+                }
+            }
+        }
     }
 
     internal sealed class Video
@@ -25,12 +44,25 @@ namespace VideoDownloader
         internal double Seconds;
         internal StreamInfo Picture;
         internal StreamInfo Sound;
+        internal StreamInfo[] AudioTracks = new StreamInfo[0];
         internal StreamInfo[] Text = new StreamInfo[0];
+
+        internal Video WithSound(StreamInfo sound)
+        {
+            var option = (Video)MemberwiseClone();
+            option.Sound = sound;
+            return option;
+        }
+
         public override string ToString()
         {
             var time = TimeSpan.FromSeconds(Seconds);
             string location = new Uri(Link.Url).Host;
-            return string.Format("{0:00}:{1:00}:{2:00}   |   {3}p   |   {4}   |   {5}", (int)time.TotalHours, time.Minutes, time.Seconds, Picture.Height, Link.Kind, location);
+            string audio = Sound == null ? "Ses yok" : Sound.AudioLabel;
+            if (Sound != null && AudioTracks.Length > 1)
+                audio += string.Format(" (ses {0})", System.Array.IndexOf(AudioTracks, Sound) + 1);
+            return string.Format("{0:00}:{1:00}:{2:00}   |   {3}p   |   {4}   |   {5}   |   {6}",
+                (int)time.TotalHours, time.Minutes, time.Seconds, Picture.Height, audio, Link.Kind, location);
         }
     }
 
@@ -131,7 +163,7 @@ namespace VideoDownloader
             return null;
         }
 
-        internal async Task<Video[]> FindVideos(MediaLink[] links, CancellationToken token)
+        internal async Task<Video[]> FindVideos(MediaLink[] links, CancellationToken token, bool preferJapanese = false)
         {
             var queue = links.Where(item => !item.Subtitle)
                 .OrderBy(item => item.Kind == "HLS" || item.Kind == "DASH" ? 0 : 1)
@@ -147,7 +179,10 @@ namespace VideoDownloader
                 }).ToArray();
                 var videos = await Task.WhenAll(tasks).ConfigureAwait(false);
                 return videos.Where(item => item != null && item.Seconds >= MinimumSeconds)
+                    .SelectMany(item => item.AudioTracks.Length == 0
+                        ? new[] { item } : item.AudioTracks.Select(item.WithSound))
                     .OrderByDescending(item => Math.Round(item.Seconds / 15))
+                    .ThenByDescending(item => preferJapanese && item.Sound != null && item.Sound.IsJapanese)
                     .ThenByDescending(item => item.Picture.Height)
                     .ThenByDescending(item => item.Text.Length)
                     .ThenByDescending(item => item.Sound != null)
@@ -185,30 +220,52 @@ namespace VideoDownloader
                     .Select(item => Number(item, "duration")).FirstOrDefault();
             if (seconds <= 0 || seconds > 24 * 60 * 60) return null;
 
-            var program = Json.Array(parsed, "programs")
+            var programs = Json.Array(parsed, "programs")
                 .Select(item => Json.Array(item, "streams").Select(ReadStream).ToArray())
-                .FirstOrDefault(items => items.Any(item => item.Index == picture.Index));
-            var sound = (program ?? streams).Where(item => item.Type == "audio").OrderByDescending(item => item.IsDefault).FirstOrDefault();
-            if (sound == null) sound = streams.Where(item => item.Type == "audio").OrderByDescending(item => item.IsDefault).FirstOrDefault();
+                .Where(items => items.Any(item => item.Index == picture.Index)).ToArray();
+            var audio = programs.SelectMany(items => items).Where(item => item.Type == "audio").ToArray();
+            if (audio.Length == 0) audio = streams.Where(item => item.Type == "audio").ToArray();
+            var audioTracks = audio.GroupBy(item => item.Index).Select(group => group.First())
+                .OrderByDescending(item => item.IsDefault).ToArray();
             return new Video
             {
-                Link = link, Seconds = seconds, Picture = picture, Sound = sound,
-                Text = (program ?? streams).Where(item => item.Type == "subtitle" && TextCodecs.Contains(item.Codec)).ToArray()
+                Link = link, Seconds = seconds, Picture = picture, Sound = audioTracks.FirstOrDefault(), AudioTracks = audioTracks,
+                Text = (programs.FirstOrDefault() ?? streams).Where(item => item.Type == "subtitle" && TextCodecs.Contains(item.Codec)).ToArray()
             };
         }
 
         private static StreamInfo ReadStream(object item)
         {
             var disposition = Json.Get(item, "disposition");
+            var tags = Json.Get(item, "tags");
+            string type = Json.Str(item, "codec_type");
             var fps = Json.Str(item, "r_frame_rate").Split('/');
             int numerator, denominator;
             return new StreamInfo {
                 Index = Integer(item, "index"), Width = Integer(item, "width"), Height = Integer(item, "height"),
                 FramesPerSecond = fps.Length == 2 && int.TryParse(fps[0], out numerator) && int.TryParse(fps[1], out denominator) && denominator > 0 ? numerator / denominator : 0,
-                Type = Json.Str(item, "codec_type"), Codec = Json.Str(item, "codec_name"),
-                Language = Json.Str(Json.Get(item, "tags"), "language"),
+                Type = type, Codec = Json.Str(item, "codec_name"),
+                Language = type == "audio" ? AudioLanguage(tags) : Json.Str(tags, "language"),
                 AttachedPicture = Integer(disposition, "attached_pic") == 1, IsDefault = Integer(disposition, "default") == 1
             };
+        }
+
+        private static string AudioLanguage(object tags)
+        {
+            string language = Json.Str(tags, "language").Trim().ToLowerInvariant();
+            switch (language.Split('-', '_')[0])
+            {
+                case "ja": case "jp": case "jpn": return "jpn";
+                case "en": case "eng": return "eng";
+                case "tr": case "tur": return "tur";
+            }
+            if (language != "" && language != "und" && language != "mul") return language;
+
+            string name = string.Join(" ", new[] { Json.Str(tags, "title"), Json.Str(tags, "handler_name"), Json.Str(tags, "comment") });
+            if (Regex.IsMatch(name, @"\b(jpn|ja|japanese|japonca)\b|日本語", RegexOptions.IgnoreCase)) return "jpn";
+            if (Regex.IsMatch(name, @"\b(eng|en|english|ingilizce|İngilizce)\b", RegexOptions.IgnoreCase)) return "eng";
+            if (Regex.IsMatch(name, @"\b(tur|tr|turkish|türkçe)\b", RegexOptions.IgnoreCase)) return "tur";
+            return language == "mul" ? "und" : language;
         }
 
         private static double Number(object item, string key)
@@ -419,6 +476,8 @@ namespace VideoDownloader
             foreach (var stream in embedded) arguments.AddRange(new[] { "-map", "0:" + stream.Index });
             for (int i = 0; i < external.Length; i++) arguments.AddRange(new[] { "-map", (i + 1) + ":s:0" });
             arguments.AddRange(new[] { "-c:v", "copy", "-c:a", "copy" });
+            if (video.Sound != null && video.Sound.IsJapanese)
+                arguments.AddRange(new[] { "-metadata:s:a:0", "language=jpn", "-disposition:a:0", "+default" });
             if (embedded.Length + external.Length > 0)
             {
                 arguments.AddRange(new[] { "-c:s", "srt" });
@@ -440,7 +499,7 @@ namespace VideoDownloader
             if (check.Code != 0) return null;
             var actual = ReadProbe(check.Output, null);
             return actual != null && actual.Seconds >= Math.Max(MinimumSeconds, video.Seconds * 0.90) &&
-                (video.Sound == null || actual.Sound != null) ? actual : null;
+                (video.Sound == null || (actual.Sound != null && (!video.Sound.IsJapanese || actual.Sound.IsJapanese))) ? actual : null;
         }
 
         private static async Task<string> SaveSubtitle(MediaLink item, string scratch, int index, CancellationToken token)
